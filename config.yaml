@@ -1,0 +1,78 @@
+# ── Project ───────────────────────────────────────────────────────────────────
+project:
+  name: critiquelab
+  hf_username: Xang01
+  hf_model_repo: critiquelab-llama3.2-1b-qlora
+  hf_space_repo: critiquelab-app
+
+# ── Data ──────────────────────────────────────────────────────────────────────
+data:
+  total_examples: 795
+  random_seed: 42
+  train_split: 0.80
+  val_split: 0.10
+  test_split: 0.10
+  raw_dir: data/raw
+  processed_dir: data/processed
+  critiques_file: data/processed/critiques.jsonl
+  triples_file: data/processed/instruction_triples.jsonl
+  classifier_file: data/processed/classifier_data.jsonl
+  splits_file: data/processed/splits.json
+  provenance_file: data/provenance.csv
+
+# ── Voice classifier (Stage 1) ────────────────────────────────────────────────
+# Option B reframing: classifier predicts the critical voice that best fits the
+# text (formalist / conceptual / emotional / critical). It is a voice recommender,
+# not a tone detector.
+classifier:
+  model_name: distilbert-base-uncased
+  num_classes: 4
+  labels: ["formalist", "conceptual", "emotional", "critical"]   # FIXED: affective → emotional
+  max_length: 256
+  batch_size: 16
+  learning_rate: 2.0e-5
+  epochs: 3
+  output_dir: "Xang01/critiquelab-voice-classifier"              # FIXED: tone → voice
+  random_seed: 42
+
+# ── LLM fine-tuning (Stage 2) ─────────────────────────────────────────────────
+finetuning:
+  base_model: meta-llama/Llama-3.2-1B
+  max_runs: 3
+  output_dir: "Xang01/critiquelab-llama3.2-1b-qlora"             # local path AND Hub repo name
+  hub_adapter_id: "Xang01/critiquelab-llama3.2-1b-qlora"         # NEW — explicit Hub fallback for Spaces
+  push_to_hub: true
+  load_in_4bit: true
+  bnb_4bit_quant_type: nf4
+  bnb_4bit_compute_dtype: float16                                # FIXED for T4
+  lora_rank: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  lora_target_modules: [q_proj, k_proj, v_proj, o_proj]
+  max_seq_length: 512
+  batch_size: 2
+  gradient_accumulation_steps: 8
+  learning_rate: 2.0e-4
+  warmup_steps: 20
+  epochs: 3
+  gradient_checkpointing: true
+  optim: paged_adamw_8bit
+
+# ── Evaluation ────────────────────────────────────────────────────────────────
+evaluation:
+  test_set_path: data/processed/test_split.jsonl
+  voices: [formalist, conceptual, emotional, critical]           # FIXED: added critical
+  n_raters: 5
+  chance_level: 0.25                                             # FIXED: 1/4 for 4-class problem
+  baseline_enabled: true
+  hallucination_audit: true
+
+# ── App ───────────────────────────────────────────────────────────────────────
+app:
+  title: "CritiqueLab"
+  max_input_chars: 6000
+  voices:
+    formalist: "Write a Formalist critique of the following creative writing excerpt, focusing on structure, technique, and formal elements."
+    conceptual: "Write a Conceptual critique of the following creative writing excerpt, focusing on ideas, meaning, and what the work argues."
+    emotional: "Write an Emotional critique of the following creative writing excerpt, focusing on emotional register, atmosphere, and feeling."
+    critical: "Write a Critical critique of the following creative writing excerpt, focusing on social context, power, and ideology."

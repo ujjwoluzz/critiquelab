@@ -1,0 +1,64 @@
+# Virtual Environment
+critique/
+.venv/
+venv/
+env/
+
+# Python Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.ipynb_checkpoints/
+*.egg-info/
+.pytest_cache/
+
+# Data — keep processed (small derived files), ignore raw
+data/raw/
+!data/raw/.gitkeep
+
+# Model weights + local training outputs (these live on HF Hub, not GitHub)
+outputs/
+models/
+Xang01/
+checkpoints/
+runs/
+wandb/
+*.ckpt
+*.pt
+*.bin
+*.safetensors
+*.gguf
+*.pth
+
+# Backups from fix scripts (fix_critiquelab*.py generated these)
+backups/
+
+# Secrets — NEVER commit these
+.env
+.env.local
+*.token
+secrets.json
+config.local.yaml
+huggingface_token.txt
+
+# Logs
+*.log
+logs/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Archives
+*.zip
+*.tar.gz
+*.tar
+
+# Gradio runtime artifacts
+gradio_cached_examples/
+flagged/
