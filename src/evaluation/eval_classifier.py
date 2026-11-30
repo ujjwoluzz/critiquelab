@@ -1,11 +1,12 @@
 """
-CritiqueLab — Classifier Evaluation
+CritiqueLab — Voice Classifier Evaluation
 Runs on the held-out test split. Outputs accuracy, macro F1, confusion matrix.
 
 Usage:
     python src/evaluation/eval_classifier.py
 """
 import json
+import os
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -15,12 +16,23 @@ from torch.utils.data import Dataset, DataLoader
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 from sklearn.metrics import classification_report, confusion_matrix, accuracy_score, f1_score
 
+import sys
+from pathlib import Path
+
+def find_project_root(start: Path) -> Path:
+    for p in [start, *start.parents]:
+        if (p / 'config.yaml').exists():
+            return p
+    raise FileNotFoundError('config.yaml not found')
+
+PROJECT_ROOT = find_project_root(Path(__file__).resolve())
+sys.path.insert(0, str(PROJECT_ROOT))
+
 from src.utils.config import load_config
-from src.utils.labels import get_labels, get_label2id
 from src.utils.io import load_jsonl, load_splits, _resolve_path
 
 
-class ToneDataset(Dataset):
+class VoiceDataset(Dataset):
     def __init__(self, records, tokenizer, max_length, label2id):
         self.records = records
         self.tokenizer = tokenizer
@@ -36,47 +48,66 @@ class ToneDataset(Dataset):
             r["text"],
             max_length=self.max_length,
             truncation=True,
+            padding="max_length",      # ← add this line
             return_tensors="pt",
         )
         return {
             "input_ids": enc["input_ids"].squeeze(),
             "attention_mask": enc["attention_mask"].squeeze(),
-            # FIXED: Use r["tone"] instead of r["tone_label"]
-            "labels": torch.tensor(self.label2id[r["tone"]]),
+            "labels": torch.tensor(self.label2id[r["voice"]]),
         }
 
 
 def main():
     cfg = load_config()
     C = cfg["classifier"]
-    labels = get_labels()
-    label2id = get_label2id()
+    labels = C["labels"]   # ['formalist', 'conceptual', 'emotional', 'critical']
+    label2id = {l: i for i, l in enumerate(labels)}
 
-    # 1. Load splits and filter test records
+    # 1. Load splits and filter test records (handles two splits.json formats)
     splits = load_splits()
     all_records = load_jsonl(cfg["data"]["classifier_file"])
-    
-    # FIXED: splits is a dictionary {id: "split_name"}
-    test_records = [r for r in all_records if splits.get(r["id"]) == "test"]
+
+    if isinstance(splits, dict) and all(isinstance(v, str) for v in splits.values()):
+        # Format A: {record_id: "train"|"val"|"test", ...}
+        test_records = [r for r in all_records if splits.get(r.get("id")) == "test"]
+    elif isinstance(splits, dict) and "test" in splits and isinstance(splits["test"], list):
+        # Format B: {"train": [ids], "val": [ids], "test": [ids]}
+        test_ids = set(splits["test"])
+        test_records = [r for r in all_records if r.get("id") in test_ids]
+    else:
+        raise ValueError(
+            f"Unrecognized splits.json format. Keys: {list(splits.keys())[:5]}. "
+            f"Expected {{id: split_name}} or {{'train/val/test': [ids]}}."
+        )
+
     print(f"Test examples: {len(test_records)}")
-
     if len(test_records) == 0:
-        raise ValueError("No test records found! Check your splits.json and classifier_data.jsonl")
+        raise ValueError(
+            "No test records found. Check that splits.json references record ids "
+            "that exist in classifier_data.jsonl."
+        )
 
-    # 2. Load model
-    model_dir = _resolve_path(C["output_dir"])
-    if not model_dir.exists():
-        raise FileNotFoundError(f"Model not found at {model_dir}. Run train.py first.")
-        
-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
-    model = AutoModelForSequenceClassification.from_pretrained(model_dir)
+    # 2. Load model — local-first, HF Hub fallback
+    hf_token = os.environ.get("HF_TOKEN")
+    local_path = _resolve_path(C["output_dir"])
+    if local_path.exists():
+        source = str(local_path)
+        print(f"Loading voice classifier from local: {source}")
+    else:
+        source = C["output_dir"]
+        print(f"Loading voice classifier from HF Hub: {source}")
+
+    tokenizer = AutoTokenizer.from_pretrained(source, token=hf_token)
+    model = AutoModelForSequenceClassification.from_pretrained(source, token=hf_token)
     model.eval()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(device)
+    print(f"Device: {device}")
 
     # 3. DataLoader
-    test_ds = ToneDataset(test_records, tokenizer, C["max_length"], label2id)
+    test_ds = VoiceDataset(test_records, tokenizer, C["max_length"], label2id)
     test_loader = DataLoader(test_ds, batch_size=C["batch_size"])
 
     # 4. Inference
@@ -90,31 +121,31 @@ def main():
             all_preds.extend(preds.cpu().numpy())
             all_true.extend(batch["labels"].numpy())
 
-    # 5. Generate Report
-    print("\n--- Test Set Classification Report ---")
-    report_str = classification_report(
-        all_true, all_preds, target_names=labels, zero_division=0
-    )
-    print(report_str)
+    # 5. Report
+    print("\n--- Voice Classifier — Test Set Report ---")
+    print(classification_report(all_true, all_preds, target_names=labels, zero_division=0))
 
-    # 6. Save JSON metrics
-    # We save both the string report (for reading) and the dictionary (for processing)
-    out_dir = _resolve_path("outputs/logs")
+    # 6. Save metrics JSON
+    out_dir = _resolve_path("evaluation")
     out_dir.mkdir(parents=True, exist_ok=True)
-    
+
     metrics_dict = {
-        "test_accuracy": accuracy_score(all_true, all_preds),
-        "test_f1_macro": f1_score(all_true, all_preds, average="macro", zero_division=0),
+        "test_accuracy": float(accuracy_score(all_true, all_preds)),
+        "test_f1_macro": float(f1_score(all_true, all_preds, average="macro", zero_division=0)),
+        "chance_level": 1.0 / len(labels),
+        "n_test_examples": len(test_records),
+        "labels": labels,
         "classification_report": classification_report(
             all_true, all_preds, target_names=labels, output_dict=True, zero_division=0
         ),
-        "confusion_matrix": confusion_matrix(all_true, all_preds).tolist()
+        "confusion_matrix": confusion_matrix(all_true, all_preds).tolist(),
     }
-    
-    with open(out_dir / "classifier_metrics.json", "w", encoding="utf-8") as f:
+
+    metrics_path = out_dir / "classifier_metrics.json"
+    with open(metrics_path, "w", encoding="utf-8") as f:
         json.dump(metrics_dict, f, indent=2)
 
-    # 7. Plot Confusion Matrix
+    # 7. Plot confusion matrix
     cm = confusion_matrix(all_true, all_preds)
     plt.figure(figsize=(6, 5))
     sns.heatmap(
@@ -123,13 +154,16 @@ def main():
     )
     plt.xlabel("Predicted")
     plt.ylabel("True")
-    plt.title("Tone Classifier — Confusion Matrix")
+    plt.title("Voice Classifier — Confusion Matrix")
     plt.tight_layout()
-    plt.savefig(out_dir / "confusion_matrix.png", dpi=150)
+    cm_path = out_dir / "confusion_matrix.png"
+    plt.savefig(cm_path, dpi=150)
     plt.close()
-    
-    print(f"\nSaved metrics to {out_dir / 'classifier_metrics.json'}")
-    print(f"Saved confusion matrix to {out_dir / 'confusion_matrix.png'}")
+
+    print(f"\nSaved metrics to {metrics_path}")
+    print(f"Saved confusion matrix to {cm_path}")
+    print(f"\nAccuracy: {metrics_dict['test_accuracy']:.4f} (chance: {metrics_dict['chance_level']:.4f})")
+    print(f"Macro F1: {metrics_dict['test_f1_macro']:.4f}")
 
 
 if __name__ == "__main__":
